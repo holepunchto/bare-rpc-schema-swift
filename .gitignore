@@ -1,0 +1,8 @@
+node_modules
+coverage
+package-lock.json
+.build
+.swiftpm
+test/fixtures/interop/Sources/Interop/Schema.swift
+test/fixtures/interop/Package.swift
+test/fixtures/interop/Package.resolved
