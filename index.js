@@ -188,7 +188,6 @@ public struct OutgoingValues<Element>: Swift.Sendable {
   let encode: @Sendable (Element) throws -> Foundation.Data
 
   public func write(_ value: Element) async throws {
-    try Swift.Task.checkCancellation()
     try await stream.write(encode(value))
   }
 }
@@ -287,17 +286,37 @@ func _remote(_ error: Swift.Error) -> BareRPC.RPCRemoteError {
     ?? BareRPC.RPCRemoteError(message: Swift.String(describing: error), code: "")
 }
 
+// Cancelling the task does not stop a producer that only writes, so stopping it also closes the
+// stream, which fails its writes.
 func _write<Element>(
   _ values: OutgoingValues<Element>,
   _ produce: @escaping @Sendable (OutgoingValues<Element>) async throws -> Swift.Void
-) -> Swift.Task<Swift.Void, Swift.Never> {
-  Swift.Task {
+) -> @Sendable () async -> Swift.Void {
+  let writing = Swift.Task {
     do {
       try await produce(values)
       await values.stream.end()
     } catch {
       await values.stream.destroy(error: _remote(error))
     }
+  }
+  return {
+    writing.cancel()
+    await values.stream.destroy()
+  }
+}
+
+func _reply(
+  _ response: @Sendable () async throws -> Foundation.Data?,
+  _ stop: @Sendable () async -> Swift.Void
+) async throws -> Foundation.Data? {
+  do {
+    let reply = try await response()
+    await stop()
+    return reply
+  } catch {
+    await stop()
+    throw error
   }
 }
 
@@ -340,7 +359,7 @@ module.exports = function generate(schema, opts = {}) {
     dependencies: {
       'bare-rpc-swift': {
         url: 'https://github.com/holepunchto/bare-rpc-swift',
-        from: '3.0.0',
+        from: '3.0.1',
         products: ['BareRPC']
       },
       'compact-encoding-swift': {
@@ -746,11 +765,8 @@ public func ${member}(_ data: ${typeOf(command.data)}) async throws {
     if (request?.stream) {
       lines.push(
         `let (outgoing, incoming) = try await rpc.createBidirectionalStream(command: ${command.id})`,
-        `let writing = _write(OutgoingValues(stream: outgoing, encode: ${encoder(request.type)}), produce)`,
-        `return IncomingValues(incoming, decode: ${decoder(response.type)}) {`,
-        '  writing.cancel()',
-        '  await outgoing.destroy()',
-        '}'
+        `let stop = _write(OutgoingValues(stream: outgoing, encode: ${encoder(request.type)}), produce)`,
+        `return IncomingValues(incoming, decode: ${decoder(response.type)}, finish: stop)`
       )
     } else {
       lines.push(
@@ -764,10 +780,9 @@ public func ${member}(_ data: ${typeOf(command.data)}) async throws {
     if (request?.stream) {
       lines.push(
         `let (outgoing, response) = try await rpc.streamRequest(command: ${command.id})`,
-        `let writing = _write(OutgoingValues(stream: outgoing, encode: ${encoder(request.type)}), produce)`,
-        'defer { writing.cancel() }'
+        `let stop = _write(OutgoingValues(stream: outgoing, encode: ${encoder(request.type)}), produce)`
       )
-      reply = 'try await response()'
+      reply = 'try await _reply(response, stop)'
     } else {
       params.push('timeout: Foundation.TimeInterval? = nil')
       reply = `try await rpc.request(${command.id}${data}, timeout: timeout)`

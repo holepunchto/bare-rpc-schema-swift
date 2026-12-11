@@ -83,9 +83,9 @@ The method of a command and its handler take these forms, by what the command se
 
 Handlers also get the `IncomingRequest` or `IncomingEvent` last. A command without data leaves out its parameter, and a request without a reply returns nothing. Every method and handler is `async throws`, except the method of an event without data, which cannot fail.
 
-`IncomingValues<T>` is an `AsyncSequence` of the values of a stream from the peer. The peer sends the next values only as the sequence is read. Once the sequence and its iterators are dropped before its end, such as when a loop over it is left, the stream is stopped, and so is the `produce` closure of a method that streams both ways: its task is cancelled, and `write(_ value)` then throws `CancellationError`.
+`IncomingValues<T>` is an `AsyncSequence` of the values of a stream from the peer. The peer sends the next values only as the sequence is read. Once the sequence and its iterators are dropped before its end, such as when a loop over it is left, the stream is stopped, and so is the `produce` closure of a method that streams both ways: its task is cancelled, and `write(_ value)` then throws.
 
-`OutgoingValues<T>` writes the values of a stream to the peer with `write(_ value)`, which waits while the peer is not reading. A method that streams its request takes a `produce` closure, which writes the values and returns once done. The stream ends when the closure returns, and the peer gets the error if it throws. A handler that streams its reply ends the stream by returning.
+`OutgoingValues<T>` writes the values of a stream to the peer with `write(_ value)`, which waits while the peer is not reading. A method that streams its request takes a `produce` closure, which writes the values and returns once done. The stream ends when the closure returns, and the peer gets the error if it throws. A handler that streams its reply ends the stream by returning. Once the reply of a streamed request has come, the `produce` closure is stopped in the same way, so the rest of its values are not sent.
 
 Only requests that send and get plain data take a `timeout`, as `bare-rpc-swift` has none for streams.
 
