@@ -96,8 +96,34 @@ test('events reach their handlers', { timeout: 600000 }, async (t) => {
   t.alike(notes, ['hello', 'ping'])
 })
 
+test('namespaces reach their handlers', { timeout: 600000 }, async (t) => {
+  const { host } = start(t)
+
+  t.alike(await host.blobs.get(2), { data: Buffer.from([0, 0]) })
+  t.alike(await host.blobs.index.list(), ['a', 'b'])
+
+  host.blobs.changed(3)
+
+  let notes = []
+  while (notes.length < 1) notes = await host.default()
+
+  t.alike(notes, ['changed 3'])
+})
+
+test('handlers of a namespace are replaced alone', { timeout: 600000 }, async (t) => {
+  const { host } = start(t)
+
+  await host.blobs.index.swap()
+
+  t.alike(await host.blobs.index.list(), ['c'])
+  await t.exception(host.blobs.index.swap(), /Unknown command/)
+  t.alike(await host.blobs.get(1), { data: Buffer.from([0]) })
+  t.is(await host.mode('auto'), 'auto')
+})
+
 test('Swift calls JavaScript', { timeout: 600000 }, async (t) => {
   const notes = []
+  const added = []
 
   const { host } = start(t, {
     hostEcho: (value) => value,
@@ -112,12 +138,17 @@ test('Swift calls JavaScript', { timeout: 600000 }, async (t) => {
     async *hostShout(values) {
       for await (const value of values) yield value.toUpperCase()
     },
-    hostNote: (n) => notes.push(n)
+    hostNote: (n) => notes.push(n),
+    blobs: {
+      put: (blob) => blob.data.length,
+      index: { add: (name) => added.push(name) }
+    }
   })
 
   await host.run()
 
   t.alike(notes, [7])
+  t.alike(added, ['x'])
 })
 
 test('names that clash in Swift', (t) => {
@@ -130,6 +161,20 @@ test('names that clash in Swift', (t) => {
     /RESERVED_NAME/
   )
   t.exception(() => generate(build((s) => s.request('rpc', { server: 'bundle' }))), /RESERVED_NAME/)
+  t.exception(
+    () => generate(build((s) => s.use('handle', (s) => s.request('get', { server: 'bundle' })))),
+    /RESERVED_NAME/
+  )
+  t.exception(
+    () =>
+      generate(
+        build((s) => {
+          s.struct('blobs-blob', fields)
+          s.use('blobs', (s) => s.struct('blob', fields))
+        })
+      ),
+    /DUPLICATE_NAME/
+  )
   t.exception(
     () =>
       generate(

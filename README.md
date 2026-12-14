@@ -35,7 +35,7 @@ fs.writeFileSync('Sources/App/Schema.swift', source)
 
 The source needs Swift 5.10 or later, and macOS 13 or iOS 15 or later.
 
-`generate.className(role)` returns the name of the class that the source declares for `role`. Its handlers are of the type named `<className>Handlers`.
+`generate.className(name)` returns the name that the source gives a role or type, such as `BlobsBlob` for the type `blobs/blob`. The handlers of the class of a role are of the type named `<className>Handlers`.
 
 ## Roles
 
@@ -65,7 +65,7 @@ let bundle = Bundle(
 
 `init(_ transport, handlers:, maxFrameSize:, maxBufferedBytes:)` starts the session. The last two are passed on to `BareRPC.RPC`. The `rpc` property is that `BareRPC.RPC`, to close the session or wait for it to end.
 
-`handle(_ handlers)` replaces the handlers as a whole. A request whose handler is `nil` is rejected with the code `UNKNOWN_COMMAND`, and an event whose handler is `nil` is dropped.
+`handle(_ handlers)` replaces the handlers of the commands of the role as a whole. A request whose handler is `nil` is rejected with the code `UNKNOWN_COMMAND`, and an event whose handler is `nil` is dropped. The handlers of namespaces are kept unless `handlers` has them, as described in [Namespaces](#namespaces).
 
 A handler gets the data of the command, if any, and then the `BareRPC.IncomingRequest` or `BareRPC.IncomingEvent`. A handler of a request returns the data of the reply. An error thrown by a handler of a request rejects the request, with the description of the error as its message. An error thrown by a handler of an event fails the session.
 
@@ -88,6 +88,38 @@ Handlers also get the `IncomingRequest` or `IncomingEvent` last. A command witho
 `OutgoingValues<T>` writes the values of a stream to the peer with `write(_ value)`, which waits while the peer is not reading. A method that streams its request takes a `produce` closure, which writes the values and returns once done. The stream ends when the closure returns, and the peer gets the error if it throws. A handler that streams its reply ends the stream by returning. Once the reply of a streamed request has come, the `produce` closure is stopped in the same way, so the rest of its values are not sent.
 
 Only requests that send and get plain data take a `timeout`, as `bare-rpc-swift` has none for streams.
+
+## Namespaces
+
+A namespace of the schema, such as `blobs` in `blobs/put`, becomes a property of the class of each role that sends or serves a command in it. Its value is a struct with a method for each command that the role sends in the namespace, its own `rpc` and `handle(_ handlers)`, and a property for each namespace within it:
+
+```swift
+let host = Host(transport)
+
+let key = try await host.blobs.put(BlobsBlob(data: data))
+let keys = try await host.blobs.index.list()
+```
+
+The handlers of a namespace are of the type named after the role and the namespace, such as `HostBlobsHandlers` for `blobs` and `HostBlobsIndexHandlers` for `blobs/index`. The handlers of a role or namespace have an optional property for the handlers of each namespace within it:
+
+```swift
+let host = Host(
+  transport,
+  handlers: HostHandlers(
+    blobs: HostBlobsHandlers(
+      changed: { key, _ in print("Changed \(key)") }
+    )
+  )
+)
+```
+
+`handle(_ handlers)` of a role or namespace replaces the handlers of the commands of its own namespace as a whole, and those of each namespace within it that `handlers` has. It keeps the handlers of the namespaces that `handlers` leaves out as they are. A module can therefore be given `host.blobs` to handle its own commands without touching the others:
+
+```swift
+host.blobs.handle(HostBlobsHandlers(changed: { key, _ in print("Changed \(key)") }))
+```
+
+Types are not nested. Their namespaces become words of their names, so the type `blobs/blob` is `BlobsBlob`.
 
 ## Types
 
@@ -125,8 +157,8 @@ Names that are Swift keywords are escaped with backticks. A type may contain its
 
 `generate()` throws a `SchemaError` from `bare-rpc-schema` when the schema cannot be expressed in Swift:
 
-- `RESERVED_NAME`: A type or role is named `Any`, `Self`, `Type`, `Protocol`, `Swift`, `Foundation`, `BareRPC`, `CompactEncoding`, `IncomingValues` or `OutgoingValues` in Swift. Or a command is named `rpc` or `handle`, or a field is named `_`.
-- `DUPLICATE_NAME`: Two types or roles have the same name in Swift, such as a role `bundle` and a type `bundle-handlers`. Or two values of an enum or branches of a variant have the same case name, such as `a-b` and `a_b`. Or a union holds an array or record and a type named `array` or `record`.
+- `RESERVED_NAME`: A type or role is named `Any`, `Self`, `Type`, `Protocol`, `Swift`, `Foundation`, `BareRPC`, `CompactEncoding`, `IncomingValues` or `OutgoingValues` in Swift. Or a command or namespace is named `rpc` or `handle`, or a field is named `_`.
+- `DUPLICATE_NAME`: Two types, roles or namespaces have the same name in Swift, such as a role `bundle` and a type `bundle-handlers`, or a type `blobs-blob` and a type `blob` in the namespace `blobs`. Or two values of an enum or branches of a variant have the same case name, such as `a-b` and `a_b`. Or a union holds an array or record and a type named `array` or `record`.
 - `INVALID_NAME`: A value of an enum or branch of a variant has no letters or digits.
 
 ## Tests

@@ -36,10 +36,10 @@ declare function generate(schema: Schema, opts?: GenerateOptions): Generated
 
 declare namespace generate {
   /**
-   * The name of the class that the generated source declares for `role`. Its handlers are of the
-   * type named `<className>Handlers`.
+   * The name that the generated source gives a role or type, such as `BlobsBlob` for the type
+   * `blobs/blob`. The handlers of the class of a role are of the type named `<className>Handlers`.
    */
-  function className(role: string): string
+  function className(name: string): string
 
   export { type GenerateOptions, type Dependency, type Generated }
 }

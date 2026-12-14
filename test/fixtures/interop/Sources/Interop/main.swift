@@ -79,6 +79,9 @@ func check(_ guest: Guest) async throws {
 
   try expect(Mode.allCases.map(\.rawValue) == ["auto", "GET", "text/plain", "1080p", "self"], "Mode")
 
+  try expect(try await guest.blobs.put(BlobsBlob(data: Data([1, 2, 3]))) == 3, "blobs.put")
+  try await guest.blobs.index.add("x")
+
   try await guest.hostNote(7)
 }
 
@@ -120,7 +123,17 @@ guest.handle(
       var sum = 0
       for try await value in values { sum += value }
       return sum
-    }
+    },
+    blobs: GuestBlobsHandlers(
+      changed: { n, _ in await notes.add("changed \(n)") },
+      get: { n, _ in BlobsBlob(data: Data(repeating: 0, count: Int(n))) },
+      index: GuestBlobsIndexHandlers(
+        list: { _ in ["a", "b"] },
+        swap: { _ in
+          guest.blobs.index.handle(GuestBlobsIndexHandlers(list: { _ in ["c"] }))
+        }
+      )
+    )
   )
 )
 
