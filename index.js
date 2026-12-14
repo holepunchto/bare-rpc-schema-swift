@@ -258,14 +258,33 @@ struct _Optional<C: CompactEncoding.Codec>: CompactEncoding.Codec {
   }
 }
 
-// The handlers are swapped as a whole, so that handlers left out of a later set stop answering.
-final class _Router: BareRPC.Handler, @unchecked Swift.Sendable {
+protocol _Handlers: Swift.Sendable {
+  func _route(_ router: BareRPC.CommandRouter)
+}
+
+// The router is rebuilt from the handlers on every change, as a command router cannot remove a
+// handler, so that handlers left out of a later set stop answering.
+final class _Router<Handlers: _Handlers>: BareRPC.Handler, @unchecked Swift.Sendable {
   private let lock = Foundation.NSLock()
+  private var handlers: Handlers
   private var router = BareRPC.CommandRouter()
 
-  var current: BareRPC.CommandRouter {
-    get { lock.withLock { router } }
-    set { lock.withLock { router = newValue } }
+  init(_ handlers: Handlers) {
+    self.handlers = handlers
+  }
+
+  private var current: BareRPC.CommandRouter {
+    lock.withLock { router }
+  }
+
+  func update(_ change: (inout Handlers) -> Swift.Void) {
+    lock.withLock {
+      change(&handlers)
+
+      let router = BareRPC.CommandRouter()
+      handlers._route(router)
+      self.router = router
+    }
   }
 
   func handle(_ request: BareRPC.IncomingRequest) async throws {
@@ -349,7 +368,13 @@ module.exports = function generate(schema, opts = {}) {
   }
 
   for (const role of roles) {
-    lines.push(generateHandlers(json, role, names), generateClass(json, role, names))
+    const tree = treeOf(json, role)
+
+    lines.push(
+      ...generateHandlers(tree, pascal(role), names, true),
+      generateClass(tree, role, names),
+      ...generateNamespaces(tree, role, [], names)
+    )
   }
 
   lines.push(runtime)
@@ -371,8 +396,8 @@ module.exports = function generate(schema, opts = {}) {
   }
 }
 
-module.exports.className = function className(role) {
-  return pascal(role)
+module.exports.className = function className(name) {
+  return pascal(name)
 }
 
 const conformances = 'Swift.Sendable, Swift.Hashable'
@@ -567,27 +592,65 @@ function readFields(fields) {
   })
 }
 
-function generateHandlers(json, role, names) {
-  const name = pascal(role) + 'Handlers'
-  const served = json.commands.filter((command) => command.server === role)
+function generateHandlers(tree, name, names, root = false) {
+  const members = [
+    ...tree.served.map((command) => ({
+      name: lastPart(command.name),
+      type: `(${handlerType(command)})?`
+    })),
+    ...[...tree.namespaces.keys()].map((namespace) => ({
+      name: camel(namespace),
+      type: `${name}${pascal(namespace)}Handlers?`
+    }))
+  ]
 
-  const properties = served.map(
-    (command) => `  public var ${names.memberOf(command)}: (${handlerType(command)})?`
-  )
+  const properties = members.map((member) => `  public var ${escape(member.name)}: ${member.type}`)
 
-  const params = served.map(
-    (command, i) => `${label(camel(command.name))} _${i}: (${handlerType(command)})? = nil`
-  )
+  const params = members.map((member, i) => `${label(member.name)} _${i}: ${member.type} = nil`)
 
-  const assignments = served.map((command, i) => `    self.${names.memberOf(command)} = _${i}`)
+  const assignments = members.map((member, i) => `    self.${escape(member.name)} = _${i}`)
 
-  return `\
-public struct ${name}: Swift.Sendable {
+  const replacements = [...tree.namespaces.keys()].map((namespace) => {
+    const member = escape(camel(namespace))
+
+    return `replaced.${member} = self.${member}.map { $0._replacing(current?.${member}) } ?? current?.${member}`
+  })
+
+  const replacing =
+    replacements.length === 0
+      ? 'self'
+      : ['var replaced = self', ...replacements, 'return replaced'].join('\n')
+
+  const routes = [
+    ...tree.served.map((command) => generateRoute(command, names)),
+    ...[...tree.namespaces.keys()].map(
+      (namespace) => `self.${escape(camel(namespace))}?._route(router)\n`
+    )
+  ]
+
+  const source = `\
+public struct ${name}Handlers: Swift.Sendable {
 ${properties.map((line) => line + '\n').join('')}
   public init${paramList(params)} {
 ${assignments.map((line) => line + '\n').join('')}  }
 }
+
+extension ${name}Handlers${root ? ': _Handlers' : ''} {
+  func _replacing(_ current: Self?) -> Self {
+${indent(replacing, 4)}
+  }
+
+  func _route(_ router: BareRPC.CommandRouter) {
+${routes.map((route) => indent(route, 4)).join('\n')}  }
+}
 `
+
+  return [
+    source,
+    ...[...tree.namespaces].flatMap(([namespace, nested]) =>
+      generateHandlers(nested, name + pascal(namespace), names)
+    )
+  ]
 }
 
 function handlerType(command) {
@@ -615,19 +678,16 @@ function handlerType(command) {
   return `@Sendable (${params.join(', ')}) async throws -> ${result}`
 }
 
-function generateClass(json, role, names) {
+function generateClass(tree, role, names) {
   const name = pascal(role)
-  const served = json.commands.filter((command) => command.server === role)
-  const sent = json.commands.filter((command) => command.client === role)
 
-  const routes = served.map((command) => generateRoute(command, names))
-  const methods = sent.map((command) => indent(generateMethod(command, names), 2))
+  const { properties, assignments } = namespaceMembers(tree, name)
 
   return `\
 public final class ${name}: Swift.Sendable {
   public let rpc: BareRPC.RPC
-
-  private let _router: _Router
+${properties.join('')}
+  private let _router: _Router<${name}Handlers>
 
   public init(
     _ transport: some BareRPC.Transport,
@@ -635,22 +695,114 @@ public final class ${name}: Swift.Sendable {
     maxFrameSize: Swift.Int = BareRPC.RPC.defaultMaxFrameSize,
     maxBufferedBytes: Swift.Int = BareRPC.RPC.defaultMaxBufferedBytes
   ) {
-    let router = _Router()
+    let router = _Router(${name}Handlers())
 
     _router = router
     rpc = BareRPC.RPC(
       transport, handler: router, maxFrameSize: maxFrameSize, maxBufferedBytes: maxBufferedBytes)
-
+${assignments.join('')}
     if let handlers { handle(handlers) }
   }
 
   public func handle(_ handlers: ${name}Handlers) {
-    let router = BareRPC.CommandRouter()
-${routes.map((route) => '\n' + indent(route, 4)).join('')}
-    _router.current = router
+    _router.update { $0 = handlers._replacing($0) }
   }
-${methods.map((method) => '\n' + method).join('')}}
+${methodsOf(tree, names)}}
 `
+}
+
+function generateNamespaces(tree, role, path, names) {
+  const root = pascal(role)
+
+  return [...tree.namespaces].flatMap(([namespace, nested]) => {
+    const inner = [...path, namespace]
+    const name = namespaceName(role, inner)
+
+    const { properties, assignments } = namespaceMembers(nested, name)
+
+    // The handlers of the namespace are replaced within those of the role, creating the handlers of
+    // the namespaces around it where there are none yet.
+    const members = inner.map((part) => escape(camel(part)))
+    const types = inner.map((_, i) => namespaceName(role, inner.slice(0, i + 1)) + 'Handlers')
+    const last = inner.length - 1
+
+    const update = [
+      ...members
+        .slice(0, last)
+        .map((member, i) => `var _${i + 1} = _${i}.${member} ?? ${types[i]}()`),
+      `_${last}.${members[last]} = handlers._replacing(_${last}.${members[last]})`,
+      ...members
+        .slice(0, last)
+        .map((member, i) => `_${i}.${member} = _${i + 1}`)
+        .reverse()
+    ]
+
+    const source = `\
+public struct ${name}: Swift.Sendable {
+  public let rpc: BareRPC.RPC
+${properties.join('')}
+  private let _router: _Router<${root}Handlers>
+
+  init(_ rpc: BareRPC.RPC, _ router: _Router<${root}Handlers>) {
+    self.rpc = rpc
+    self._router = router
+${assignments.join('')}  }
+
+  public func handle(_ handlers: ${name}Handlers) {
+    _router.update { _0 in
+${indent(update.join('\n'), 6)}
+    }
+  }
+${methodsOf(nested, names)}}
+`
+
+    return [source, ...generateNamespaces(nested, role, inner, names)]
+  })
+}
+
+function namespaceMembers(tree, name) {
+  const namespaces = [...tree.namespaces.keys()]
+
+  return {
+    properties: namespaces.map(
+      (namespace) => `  public let ${escape(camel(namespace))}: ${name}${pascal(namespace)}\n`
+    ),
+    assignments: namespaces.map(
+      (namespace) =>
+        `    self.${escape(camel(namespace))} = ${name}${pascal(namespace)}(rpc, router)\n`
+    )
+  }
+}
+
+function namespaceName(role, path) {
+  return pascal(role) + path.map(pascal).join('')
+}
+
+function methodsOf(tree, names) {
+  return tree.sent.map((command) => '\n' + indent(generateMethod(command, names), 2)).join('')
+}
+
+// The commands that a role serves and sends, grouped by their namespaces.
+function treeOf(json, role) {
+  const root = { served: [], sent: [], namespaces: new Map() }
+
+  for (const command of json.commands) {
+    if (command.server !== role && command.client !== role) continue
+
+    let tree = root
+
+    for (const namespace of command.name.split('/').slice(0, -1)) {
+      if (!tree.namespaces.has(namespace)) {
+        tree.namespaces.set(namespace, { served: [], sent: [], namespaces: new Map() })
+      }
+
+      tree = tree.namespaces.get(namespace)
+    }
+
+    tree[command.server === role ? 'served' : 'sent'].push(command)
+  }
+
+  return root
 }
 
 function paramList(params) {
@@ -672,7 +824,7 @@ function generateRoute(command, names) {
     const args = command.data ? `_decode(${codecOf(command.data)}, event.data), event` : 'event'
 
     return `\
-if let handler = handlers.${member} {
+if let handler = self.${member} {
   router.on(event: ${command.id}) { event in
     try await handler(${args})
   }
@@ -717,7 +869,7 @@ if let handler = handlers.${member} {
   }
 
   return `\
-if let handler = handlers.${member} {
+if let handler = self.${member} {
   router.on(request: ${command.id}) { request in
 ${indent(lines.join('\n'), 4)}
   }
@@ -922,18 +1074,36 @@ class Names {
       if (type.kind !== 'struct') this.cases.set(type.name, casesOf(type))
     }
 
+    const claimNamespaces = (tree, role, path) => {
+      for (const [namespace, nested] of tree.namespaces) {
+        const inner = [...path, namespace]
+        const name = namespaceName(role, inner)
+        const owner = `Namespace '${inner.join('/')}' of role '${role}'`
+
+        claim(name, owner)
+        claim(name + 'Handlers', `The handlers of ${owner.toLowerCase()}`)
+        claimNamespaces(nested, role, inner)
+      }
+    }
+
     for (const role of roles) {
       claim(pascal(role), `Role '${role}'`)
       claim(pascal(role) + 'Handlers', `The handlers of role '${role}'`)
+      claimNamespaces(treeOf(json, role), role, [])
     }
 
     for (const command of json.commands) {
-      const name = camel(command.name)
+      const parts = command.name.split('/')
 
-      if (reservedMembers.has(name)) {
-        throw SchemaError.RESERVED_NAME(
-          `Command '${command.name}' is named '${name}' in Swift, which is reserved`
-        )
+      for (const [i, part] of parts.entries()) {
+        const name = camel(part)
+        const what = i === parts.length - 1 ? 'Command' : 'Namespace'
+
+        if (reservedMembers.has(name)) {
+          throw SchemaError.RESERVED_NAME(
+            `${what} '${parts.slice(0, i + 1).join('/')}' is named '${name}' in Swift, which is reserved`
+          )
+        }
       }
     }
   }
@@ -943,7 +1113,7 @@ class Names {
   }
 
   memberOf(command) {
-    return escape(camel(command.name))
+    return escape(lastPart(command.name))
   }
 }
 
@@ -1034,8 +1204,14 @@ function escape(name) {
   return keywords.has(name) ? '`' + name + '`' : name
 }
 
+// Namespaces are words of the name too, so that a type such as `blobs/blob` is `BlobsBlob`.
 function camel(name) {
-  return name.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())
+  return name.replace(/[-/]([a-z])/g, (_, letter) => letter.toUpperCase())
+}
+
+// The member of a command within its namespace, such as `put` for `blobs/put`.
+function lastPart(name) {
+  return camel(name.slice(name.lastIndexOf('/') + 1))
 }
 
 function pascal(name) {
